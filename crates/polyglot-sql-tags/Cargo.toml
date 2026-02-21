@@ -1,0 +1,19 @@
+[package]
+name = "polyglot-sql-tags"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "SQL query tag analysis — detects anti-patterns natively in Rust"
+
+[dependencies]
+polyglot-sql = { path = "../polyglot-sql" }
+serde = { workspace = true }
+serde_json = { workspace = true }
+rayon = { version = "1.10", optional = true }
+
+[features]
+default = []
+parallel = ["rayon"]
+
+[dev-dependencies]
+pretty_assertions = "1.4"

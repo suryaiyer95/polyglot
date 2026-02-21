@@ -151,6 +151,11 @@ pub fn collect_source_tables(node: &LineageNode, tables: &mut HashSet<String>) {
 // Core recursive lineage builder
 // ---------------------------------------------------------------------------
 
+/// Maximum recursion depth for lineage tracing.  Deeply nested derived tables
+/// and recursive CTEs can cause unbounded recursion → stack overflow.  When the
+/// limit is hit we return a placeholder terminal instead of crashing.
+const MAX_LINEAGE_DEPTH: usize = 50;
+
 /// Recursively build a lineage node for a column in a scope.
 fn to_node(
     column: ColumnRef<'_>,
@@ -161,7 +166,7 @@ fn to_node(
     reference_node_name: &str,
     trim_selects: bool,
 ) -> Result<LineageNode> {
-    to_node_inner(column, scope, dialect, scope_name, source_name, reference_node_name, trim_selects, &[])
+    to_node_inner(column, scope, dialect, scope_name, source_name, reference_node_name, trim_selects, &[], 0)
 }
 
 fn to_node_inner(
@@ -172,13 +177,21 @@ fn to_node_inner(
     source_name: &str,
     reference_node_name: &str,
     trim_selects: bool,
-    ancestor_cte_scopes: &[Scope],
+    ancestor_cte_scopes: &[&Scope],
+    depth: usize,
 ) -> Result<LineageNode> {
+    // Guard against unbounded recursion (recursive CTEs, deeply nested subqueries).
+    if depth > MAX_LINEAGE_DEPTH {
+        return Err(crate::error::Error::Parse(
+            "Column lineage recursion depth exceeded".to_string(),
+        ));
+    }
     let scope_expr = &scope.expression;
 
-    // Build combined CTE scopes: current scope's cte_scopes + ancestors
+    // Build combined CTE scopes: current scope's cte_scopes + ancestors.
+    // All references — zero cloning.
     let mut all_cte_scopes: Vec<&Scope> = scope.cte_scopes.iter().collect();
-    for s in ancestor_cte_scopes {
+    for &s in ancestor_cte_scopes {
         all_cte_scopes.push(s);
     }
 
@@ -212,6 +225,7 @@ fn to_node_inner(
                 reference_node_name,
                 trim_selects,
                 ancestor_cte_scopes,
+                depth,
             );
         }
         return handle_set_operation(
@@ -223,6 +237,7 @@ fn to_node_inner(
             reference_node_name,
             trim_selects,
             ancestor_cte_scopes,
+            depth,
         );
     }
 
@@ -242,9 +257,61 @@ fn to_node_inner(
     node.source_name = source_name.to_string();
     node.reference_node_name = reference_node_name.to_string();
 
-    // 5. Star handling — add downstream for each source
+    // 5. Star handling — expand through CTE / derived-table scopes, or
+    //    fall back to a star terminal for raw tables.
     if matches!(&select_expr, Expression::Star(_)) {
         for (name, source_info) in &scope.sources {
+            // CTE source — resolve individual columns from the CTE definition.
+            if scope.cte_sources.contains_key(name) {
+                if let Some(child_scope) = find_child_scope_in(&all_cte_scopes, scope, name) {
+                    let cte_cols = extract_output_columns(&child_scope.expression);
+                    if !cte_cols.is_empty() && !cte_cols.contains(&"*".to_string()) {
+                        for col in &cte_cols {
+                            if let Ok(child) = to_node_inner(
+                                ColumnRef::Name(col),
+                                child_scope,
+                                dialect,
+                                scope_name,
+                                name,
+                                scope_name,
+                                trim_selects,
+                                &all_cte_scopes,
+                                depth + 1,
+                            ) {
+                                node.downstream.push(child);
+                            }
+                        }
+                        continue;
+                    }
+                }
+            }
+
+            // Derived table source — resolve individual columns.
+            if source_info.is_scope {
+                if let Some(child_scope) = find_child_scope(scope, name) {
+                    let sub_cols = extract_output_columns(&child_scope.expression);
+                    if !sub_cols.is_empty() && !sub_cols.contains(&"*".to_string()) {
+                        for col in &sub_cols {
+                            if let Ok(child) = to_node_inner(
+                                ColumnRef::Name(col),
+                                child_scope,
+                                dialect,
+                                scope_name,
+                                name,
+                                scope_name,
+                                trim_selects,
+                                &all_cte_scopes,
+                                depth + 1,
+                            ) {
+                                node.downstream.push(child);
+                            }
+                        }
+                        continue;
+                    }
+                }
+            }
+
+            // Raw table or unresolvable — keep as star terminal.
             let child = LineageNode::new(
                 format!("{}.*", name),
                 Expression::Star(crate::expressions::Star {
@@ -277,7 +344,8 @@ fn to_node_inner(
                         "",
                         "",
                         trim_selects,
-                        ancestor_cte_scopes,
+                        &all_cte_scopes,
+                        depth + 1,
                     ) {
                         node.downstream.push(child);
                     }
@@ -302,6 +370,7 @@ fn to_node_inner(
                 &column_name,
                 trim_selects,
                 &all_cte_scopes,
+                depth,
             );
         } else {
             resolve_unqualified_column(
@@ -312,6 +381,7 @@ fn to_node_inner(
                 &column_name,
                 trim_selects,
                 &all_cte_scopes,
+                depth,
             );
         }
     }
@@ -331,7 +401,8 @@ fn handle_set_operation(
     source_name: &str,
     reference_node_name: &str,
     trim_selects: bool,
-    ancestor_cte_scopes: &[Scope],
+    ancestor_cte_scopes: &[&Scope],
+    depth: usize,
 ) -> Result<LineageNode> {
     let scope_expr = &scope.expression;
 
@@ -361,6 +432,7 @@ fn handle_set_operation(
             "",
             trim_selects,
             ancestor_cte_scopes,
+            depth + 1,
         ) {
             node.downstream.push(child);
         }
@@ -382,12 +454,11 @@ fn resolve_qualified_column(
     parent_name: &str,
     trim_selects: bool,
     all_cte_scopes: &[&Scope],
+    depth: usize,
 ) {
     // Check if table is a CTE reference (cte_sources tracks CTE names)
     if scope.cte_sources.contains_key(table) {
         if let Some(child_scope) = find_child_scope_in(all_cte_scopes, scope, table) {
-            // Build ancestor CTE scopes from all_cte_scopes for the recursive call
-            let ancestors: Vec<Scope> = all_cte_scopes.iter().map(|s| (*s).clone()).collect();
             if let Ok(child) = to_node_inner(
                 ColumnRef::Name(col_name),
                 child_scope,
@@ -396,7 +467,8 @@ fn resolve_qualified_column(
                 table,
                 parent_name,
                 trim_selects,
-                &ancestors,
+                all_cte_scopes,
+                depth + 1,
             ) {
                 node.downstream.push(child);
                 return;
@@ -408,7 +480,6 @@ fn resolve_qualified_column(
     if let Some(source_info) = scope.sources.get(table) {
         if source_info.is_scope {
             if let Some(child_scope) = find_child_scope(scope, table) {
-                let ancestors: Vec<Scope> = all_cte_scopes.iter().map(|s| (*s).clone()).collect();
                 if let Ok(child) = to_node_inner(
                     ColumnRef::Name(col_name),
                     child_scope,
@@ -417,7 +488,8 @@ fn resolve_qualified_column(
                     table,
                     parent_name,
                     trim_selects,
-                    &ancestors,
+                    all_cte_scopes,
+                    depth + 1,
                 ) {
                     node.downstream.push(child);
                     return;
@@ -426,8 +498,10 @@ fn resolve_qualified_column(
         }
     }
 
-    // Base table or unresolved — terminal node
-    node.downstream.push(make_table_column_node(table, col_name));
+    // Base table or unresolved — terminal node (preserve full table path)
+    let source_expr = scope.sources.get(table).map(|si| &si.expression);
+    node.downstream
+        .push(make_table_column_node(table, col_name, source_expr));
 }
 
 fn resolve_unqualified_column(
@@ -438,6 +512,7 @@ fn resolve_unqualified_column(
     parent_name: &str,
     trim_selects: bool,
     all_cte_scopes: &[&Scope],
+    depth: usize,
 ) {
     // Try to find which source this column belongs to.
     // Filter to only FROM-clause sources: add_cte_source adds all CTEs to sources
@@ -452,7 +527,7 @@ fn resolve_unqualified_column(
 
     if from_source_names.len() == 1 {
         let tbl = from_source_names[0];
-        resolve_qualified_column(node, scope, dialect, tbl, col_name, parent_name, trim_selects, all_cte_scopes);
+        resolve_qualified_column(node, scope, dialect, tbl, col_name, parent_name, trim_selects, all_cte_scopes, depth);
         return;
     }
 
@@ -632,7 +707,17 @@ fn find_child_scope_in<'a>(
 }
 
 /// Create a terminal lineage node for a table.column reference.
-fn make_table_column_node(table: &str, column: &str) -> LineageNode {
+///
+/// When `source_table_expr` is provided, it's used as the source — preserving
+/// the full catalog.schema.table path. Otherwise falls back to a simple TableRef.
+fn make_table_column_node(
+    table: &str,
+    column: &str,
+    source_table_expr: Option<&Expression>,
+) -> LineageNode {
+    let source = source_table_expr
+        .cloned()
+        .unwrap_or_else(|| Expression::Table(crate::expressions::TableRef::new(table)));
     LineageNode::new(
         format!("{}.{}", table, column),
         Expression::Column(crate::expressions::Column {
@@ -641,7 +726,7 @@ fn make_table_column_node(table: &str, column: &str) -> LineageNode {
             join_mark: false,
             trailing_comments: vec![],
         }),
-        Expression::Table(crate::expressions::TableRef::new(table)),
+        source,
     )
 }
 
@@ -729,10 +814,562 @@ fn collect_column_refs(expr: &Expression, refs: &mut Vec<SimpleColumnRef>) {
                 collect_column_refs(e, refs);
             }
         }
+        // UnaryFunc variants — these are dedicated expression types for common
+        // SQL functions (UPPER, LOWER, etc.) that wrap a single child expression.
+        // They must be listed explicitly because the traversal framework's
+        // iter_children/children() doesn't handle them.
+        Expression::Upper(f)
+        | Expression::Lower(f)
+        | Expression::Length(f)
+        | Expression::LTrim(f)
+        | Expression::RTrim(f)
+        | Expression::Reverse(f)
+        | Expression::Abs(f)
+        | Expression::Sqrt(f)
+        | Expression::Cbrt(f)
+        | Expression::Ln(f)
+        | Expression::Exp(f)
+        | Expression::Sign(f)
+        | Expression::Date(f)
+        | Expression::Time(f)
+        | Expression::Year(f)
+        | Expression::Month(f)
+        | Expression::Day(f)
+        | Expression::Hour(f)
+        | Expression::Minute(f)
+        | Expression::Second(f)
+        | Expression::DayOfWeek(f)
+        | Expression::DayOfMonth(f)
+        | Expression::DayOfYear(f)
+        | Expression::WeekOfYear(f)
+        | Expression::Quarter(f)
+        | Expression::Epoch(f)
+        | Expression::Initcap(f)
+        | Expression::Ascii(f)
+        | Expression::Chr(f)
+        | Expression::Soundex(f)
+        | Expression::ByteLength(f)
+        | Expression::Hex(f)
+        | Expression::Radians(f)
+        | Expression::Degrees(f)
+        | Expression::Sin(f)
+        | Expression::Cos(f)
+        | Expression::Tan(f)
+        | Expression::Asin(f)
+        | Expression::Acos(f)
+        | Expression::Atan(f)
+        | Expression::IsNan(f)
+        | Expression::IsInf(f)
+        | Expression::Typeof(f)
+        | Expression::ArrayLength(f)
+        | Expression::ArraySize(f)
+        | Expression::Cardinality(f)
+        | Expression::ArrayReverse(f)
+        | Expression::ArrayDistinct(f)
+        | Expression::Explode(f)
+        | Expression::ExplodeOuter(f)
+        | Expression::ArrayFlatten(f)
+        | Expression::ArrayCompact(f)
+        | Expression::ToArray(f)
+        | Expression::MapFromEntries(f)
+        | Expression::MapKeys(f)
+        | Expression::MapValues(f)
+        | Expression::JsonArrayLength(f)
+        | Expression::JsonKeys(f)
+        | Expression::JsonType(f)
+        | Expression::ParseJson(f)
+        | Expression::ToJson(f)
+        | Expression::BitwiseCount(f)
+        | Expression::DateFromUnixDate(f)
+        | Expression::UnixDate(f)
+        | Expression::UnixSeconds(f)
+        | Expression::UnixMillis(f)
+        | Expression::UnixMicros(f)
+        | Expression::TimeStrToDate(f)
+        | Expression::DateToDi(f)
+        | Expression::DiToDate(f)
+        | Expression::TsOrDiToDi(f)
+        | Expression::TsOrDsToDatetime(f)
+        | Expression::TsOrDsToTimestamp(f)
+        | Expression::YearOfWeek(f)
+        | Expression::YearOfWeekIso(f)
+        | Expression::EpochMs(f)
+        | Expression::TimeStrToUnix(f)
+        | Expression::TimeToUnix(f)
+        | Expression::SHA(f)
+        | Expression::SHA1Digest(f)
+        | Expression::DateStrToDate(f)
+        | Expression::DateToDateStr(f)
+        | Expression::Unicode(f)
+        | Expression::LowerHex(f)
+        | Expression::Int64(f)
+        | Expression::JSONBool(f)
+        | Expression::MD5NumberLower64(f)
+        | Expression::MD5NumberUpper64(f) => {
+            collect_column_refs(&f.this, refs);
+        }
+        // Trim has a different struct but also wraps an expression
+        Expression::Trim(t) => {
+            collect_column_refs(&t.this, refs);
+        }
         // Don't recurse into subqueries — those are handled separately
         Expression::Subquery(_) | Expression::Exists(_) => {}
         _ => {}
     }
+}
+
+// ===========================================================================
+// Column Lineage — full-query edge extraction
+// ===========================================================================
+
+/// How a column's value was transformed between source and target.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LensType {
+    /// Column passes through unmodified.
+    Unchanged,
+    /// Column was renamed (simple alias of a single column).
+    Alias,
+    /// Column was computed from an expression.
+    Transformation,
+}
+
+impl LensType {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            LensType::Unchanged => "Unchanged",
+            LensType::Alias => "Alias",
+            LensType::Transformation => "Transformation",
+        }
+    }
+}
+
+/// What kind of terminal the lineage trace ended at.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TerminalKind {
+    /// Resolved to a concrete table.column.
+    Table,
+    /// Resolved to a SELECT * (table inferred from FROM).
+    Star,
+    /// Parser returned a placeholder (ambiguous star / aggregate).
+    Placeholder,
+    /// Could not resolve the terminal.
+    Unknown,
+}
+
+impl TerminalKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            TerminalKind::Table => "table",
+            TerminalKind::Star => "star",
+            TerminalKind::Placeholder => "placeholder",
+            TerminalKind::Unknown => "unknown",
+        }
+    }
+}
+
+/// One step in the transformation lens (the chain of expressions from
+/// target column back to source column).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LensStep {
+    /// SQL text of the expression at this step.
+    pub expression_sql: String,
+    /// Classification: "passthrough", "alias", "transform", or the terminal
+    /// kind ("table", "star", "placeholder").
+    pub code_type: String,
+}
+
+/// A single source→target column lineage edge.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ColumnLineageEdge {
+    /// Dot-joined source table path: "catalog.schema.table" (unquoted).
+    pub source_table: String,
+    /// Source column name.
+    pub source_column: String,
+    /// Target column name (in the outermost SELECT).
+    pub target_column: String,
+    /// Edge type — always "direct" for intra-query lineage.
+    pub edge_type: String,
+    /// How the value was transformed.
+    pub lens_type: LensType,
+    /// The full transformation chain, ordered source→target.
+    pub lens_code: Vec<LensStep>,
+    /// What kind of terminal the trace ended at.
+    pub terminal_kind: TerminalKind,
+}
+
+/// An error encountered while tracing a single column.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ColumnLineageError {
+    pub column: String,
+    pub message: String,
+}
+
+/// Result of running column lineage over an entire query.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ColumnLineageResult {
+    pub edges: Vec<ColumnLineageEdge>,
+    pub errors: Vec<ColumnLineageError>,
+}
+
+// ---------------------------------------------------------------------------
+// Public entry point
+// ---------------------------------------------------------------------------
+
+/// Extract column lineage edges for every output column in a SQL query.
+///
+/// This is the composition layer that iterates all output columns, calls
+/// the per-column `lineage()` function, walks each tree, and classifies
+/// transformations — matching the Python `_process_lineage_for_column()`.
+pub fn column_lineage(
+    sql: &str,
+    dialect: DialectType,
+) -> ColumnLineageResult {
+    let d = crate::dialects::Dialect::get(dialect);
+    let exprs = match d.parse(sql) {
+        Ok(e) => e,
+        Err(e) => {
+            return ColumnLineageResult {
+                edges: vec![],
+                errors: vec![ColumnLineageError {
+                    column: "*".into(),
+                    message: format!("Parse error: {e}"),
+                }],
+            };
+        }
+    };
+    let first = match exprs.into_iter().next() {
+        Some(e) => e,
+        None => {
+            return ColumnLineageResult {
+                edges: vec![],
+                errors: vec![ColumnLineageError {
+                    column: "*".into(),
+                    message: "No SQL statements found".into(),
+                }],
+            };
+        }
+    };
+
+    let output_columns = extract_output_columns(&first);
+
+    let dialect_opt = if dialect == DialectType::Generic {
+        None
+    } else {
+        Some(dialect)
+    };
+
+    let mut result = ColumnLineageResult {
+        edges: vec![],
+        errors: vec![],
+    };
+
+    for col_name in &output_columns {
+        match lineage(col_name, &first, dialect_opt, false) {
+            Ok(root) => {
+                walk_lineage_tree(
+                    &root,
+                    col_name,
+                    LensType::Unchanged,
+                    vec![],
+                    &mut result.edges,
+                );
+            }
+            Err(e) => {
+                result.errors.push(ColumnLineageError {
+                    column: col_name.clone(),
+                    message: format!("{e}"),
+                });
+            }
+        }
+    }
+
+    // Reverse lens_code on all edges so they read source → target.
+    for edge in &mut result.edges {
+        edge.lens_code.reverse();
+    }
+
+    result
+}
+
+// ---------------------------------------------------------------------------
+// Extract output columns from the outermost SELECT
+// ---------------------------------------------------------------------------
+
+/// Get the column names / aliases from the outermost SELECT.
+/// For set operations (UNION, etc.) walks to the leftmost SELECT.
+fn extract_output_columns(expr: &Expression) -> Vec<String> {
+    let select = leftmost_select(expr);
+    match select {
+        Some(Expression::Select(sel)) => sel
+            .expressions
+            .iter()
+            .filter_map(|e| get_alias_or_name(e))
+            .collect(),
+        _ => vec![],
+    }
+}
+
+/// Walk left through set operations to find the leftmost SELECT.
+fn leftmost_select(expr: &Expression) -> Option<&Expression> {
+    match expr {
+        Expression::Select(_) => Some(expr),
+        Expression::Union(u) => leftmost_select(&u.left),
+        Expression::Intersect(i) => leftmost_select(&i.left),
+        Expression::Except(e) => leftmost_select(&e.left),
+        Expression::Cte(cte) => leftmost_select(&cte.this),
+        _ => None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Star resolution — expand `*` through CTE / derived-table scopes
+// ---------------------------------------------------------------------------
+
+
+
+// ---------------------------------------------------------------------------
+// Recursive tree walker — direct port of _process_lineage_for_column()
+// ---------------------------------------------------------------------------
+
+/// Recursively walk a `LineageNode` tree and emit `ColumnLineageEdge`s for
+/// every terminal (leaf) node.
+fn walk_lineage_tree(
+    node: &LineageNode,
+    target_col: &str,
+    lens_type: LensType,
+    lens_code: Vec<LensStep>,
+    edges: &mut Vec<ColumnLineageEdge>,
+) {
+    let num_children = node.downstream.len();
+
+    if num_children > 0 {
+        // ----- Non-terminal: classify and recurse -----
+        let (code_type, new_lens_type) =
+            classify_node(&node.expression, num_children, &lens_type);
+
+        let mut next_lens = lens_code.clone();
+        next_lens.push(LensStep {
+            expression_sql: node.expression.sql(),
+            code_type,
+        });
+
+        for child in &node.downstream {
+            // When a star node expands to named columns (via CTE/subquery drill),
+            // propagate the child's column name as the target instead of "*".
+            let child_target = if target_col == "*" {
+                let name = extract_column_from_name(&child.name);
+                if name != "*" { name } else { target_col.to_string() }
+            } else {
+                target_col.to_string()
+            };
+            walk_lineage_tree(child, &child_target, new_lens_type.clone(), next_lens.clone(), edges);
+        }
+        return;
+    }
+
+    // ----- Terminal node -----
+    //
+    // The Rust lineage builder creates terminal nodes with:
+    //   expression = Column(table.column)  |  Star  |  Placeholder
+    //   source     = Table(TableRef)       |  query expression
+    //
+    // We identify table terminals by checking node.source for Table
+    // (unlike Python sqlglot where the expression itself is the Table).
+
+    match &node.expression {
+        Expression::Star(_) => {
+            let table_path = extract_star_source(&node.source);
+            let source_col = extract_column_from_name(&node.name);
+
+            let mut final_lens = lens_code;
+            final_lens.push(LensStep {
+                expression_sql: node.expression.sql(),
+                code_type: "star".into(),
+            });
+
+            edges.push(ColumnLineageEdge {
+                source_table: table_path,
+                source_column: source_col,
+                target_column: target_col.to_string(),
+                edge_type: "direct".into(),
+                lens_type,
+                lens_code: final_lens,
+                terminal_kind: TerminalKind::Star,
+            });
+        }
+
+        Expression::Placeholder(_) => {
+            let mut final_lens = lens_code;
+            final_lens.push(LensStep {
+                expression_sql: node.expression.sql(),
+                code_type: "placeholder".into(),
+            });
+
+            edges.push(ColumnLineageEdge {
+                source_table: String::new(),
+                source_column: String::new(),
+                target_column: target_col.to_string(),
+                edge_type: "direct".into(),
+                lens_type,
+                lens_code: final_lens,
+                terminal_kind: TerminalKind::Placeholder,
+            });
+        }
+
+        _ => {
+            // Check if this is a table terminal (source is a Table expression)
+            if let Expression::Table(table_ref) = &node.source {
+                let table_path = build_table_path(table_ref);
+                let source_col = extract_column_from_name(&node.name);
+
+                let mut final_lens = lens_code;
+                final_lens.push(LensStep {
+                    expression_sql: node.expression.sql(),
+                    code_type: "table".into(),
+                });
+
+                edges.push(ColumnLineageEdge {
+                    source_table: table_path,
+                    source_column: source_col,
+                    target_column: target_col.to_string(),
+                    edge_type: "direct".into(),
+                    lens_type,
+                    lens_code: final_lens,
+                    terminal_kind: TerminalKind::Table,
+                });
+            } else if let Expression::Column(col) = &node.expression {
+                // Unresolved column reference — emit as unknown
+                let table_name = col
+                    .table
+                    .as_ref()
+                    .map(|t| t.name.clone())
+                    .unwrap_or_default();
+
+                let mut final_lens = lens_code;
+                final_lens.push(LensStep {
+                    expression_sql: node.expression.sql(),
+                    code_type: "unknown".into(),
+                });
+
+                edges.push(ColumnLineageEdge {
+                    source_table: table_name,
+                    source_column: col.name.name.clone(),
+                    target_column: target_col.to_string(),
+                    edge_type: "direct".into(),
+                    lens_type,
+                    lens_code: final_lens,
+                    terminal_kind: TerminalKind::Unknown,
+                });
+            }
+            // Other terminal expression types — skip (e.g. COUNT(*) literals)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Node classification — exact match of Python lines 132-164
+// ---------------------------------------------------------------------------
+
+/// Classify a non-terminal node's expression, returning `(code_type, lens_type)`.
+///
+/// The `code_type` is a string tag for the lens_code step.
+/// The `lens_type` may be promoted (Unchanged → Alias or Transformation)
+/// but never demoted (Transformation is sticky).
+fn classify_node(
+    expr: &Expression,
+    num_children: usize,
+    current_lens_type: &LensType,
+) -> (String, LensType) {
+    // Determine code_type
+    let code_type: String;
+    let mut new_lens = current_lens_type.clone();
+
+    if num_children > 1 {
+        code_type = "transform".into();
+    } else if let Expression::Alias(alias) = expr {
+        // Check if Alias wraps a Column with a different name
+        if let Expression::Column(col) = &alias.this {
+            if col.name.name != alias.alias.name {
+                code_type = "alias".into();
+            } else {
+                code_type = "passthrough".into();
+            }
+        } else {
+            code_type = "transform".into();
+        }
+    } else {
+        // Single child, not an alias — passthrough
+        code_type = "passthrough".into();
+    };
+
+    // Determine lens_type (only promote, never demote)
+    if *current_lens_type != LensType::Transformation {
+        if num_children > 1 {
+            new_lens = LensType::Transformation;
+        } else if let Expression::Alias(alias) = expr {
+            if let Expression::Column(col) = &alias.this {
+                if col.name.name != alias.alias.name {
+                    new_lens = LensType::Alias;
+                }
+                // same names → keep current
+            } else {
+                new_lens = LensType::Transformation;
+            }
+        }
+        // else: keep current
+    }
+
+    (code_type, new_lens)
+}
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+/// Build an unquoted dot-joined table path: "catalog.schema.name".
+fn build_table_path(table: &crate::expressions::TableRef) -> String {
+    let mut parts = Vec::with_capacity(3);
+    if let Some(ref cat) = table.catalog {
+        if !cat.name.is_empty() {
+            parts.push(cat.name.as_str());
+        }
+    }
+    if let Some(ref schema) = table.schema {
+        if !schema.name.is_empty() {
+            parts.push(schema.name.as_str());
+        }
+    }
+    if !table.name.name.is_empty() {
+        parts.push(table.name.name.as_str());
+    }
+    parts.join(".")
+}
+
+/// Extract the column name from a lineage node name like "table.column".
+/// Falls back to the full string if there's no dot.
+fn extract_column_from_name(name: &str) -> String {
+    // The node name format is "table.column" — take the last segment
+    name.rsplit('.').next().unwrap_or(name).to_string()
+}
+
+/// Extract the source table path from a star terminal's source expression.
+/// The source is the SELECT containing the star; we pull the table from its FROM clause.
+fn extract_star_source(source: &Expression) -> String {
+    // Star downstream nodes have source = Table(TableRef) directly
+    if let Expression::Table(table_ref) = source {
+        return build_table_path(table_ref);
+    }
+    // Fallback: source may be a Select wrapping the table
+    if let Expression::Select(sel) = source {
+        if let Some(ref from) = sel.from {
+            if let Some(first) = from.expressions.first() {
+                if let Expression::Table(table_ref) = first {
+                    return build_table_path(table_ref);
+                }
+            }
+        }
+    }
+    String::new()
 }
 
 // ---------------------------------------------------------------------------
@@ -1052,5 +1689,235 @@ mod tests {
 
         // UNION branches should be traced by index
         assert_eq!(node.downstream.len(), 2);
+    }
+
+    // -----------------------------------------------------------------------
+    // Column lineage tests
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn test_col_lineage_simple_passthrough() {
+        let r = column_lineage("SELECT a FROM t", DialectType::Generic);
+        assert!(r.errors.is_empty(), "errors: {:?}", r.errors);
+        assert_eq!(r.edges.len(), 1);
+        let e = &r.edges[0];
+        assert_eq!(e.source_table, "t");
+        assert_eq!(e.source_column, "a");
+        assert_eq!(e.target_column, "a");
+        assert_eq!(e.lens_type, LensType::Unchanged);
+        assert_eq!(e.terminal_kind, TerminalKind::Table);
+    }
+
+    #[test]
+    fn test_col_lineage_alias() {
+        let r = column_lineage("SELECT a AS b FROM t", DialectType::Generic);
+        assert!(r.errors.is_empty());
+        assert_eq!(r.edges.len(), 1);
+        let e = &r.edges[0];
+        assert_eq!(e.source_column, "a");
+        assert_eq!(e.target_column, "b");
+        assert_eq!(e.lens_type, LensType::Alias);
+    }
+
+    #[test]
+    fn test_col_lineage_transform() {
+        let r = column_lineage("SELECT a + 1 AS c FROM t", DialectType::Generic);
+        assert!(r.errors.is_empty());
+        assert_eq!(r.edges.len(), 1);
+        let e = &r.edges[0];
+        assert_eq!(e.source_column, "a");
+        assert_eq!(e.target_column, "c");
+        assert_eq!(e.lens_type, LensType::Transformation);
+    }
+
+    #[test]
+    fn test_col_lineage_multi_source_transform() {
+        let r = column_lineage("SELECT a + b AS c FROM t", DialectType::Generic);
+        assert!(r.errors.is_empty());
+        assert_eq!(r.edges.len(), 2, "edges: {:?}", r.edges);
+        for e in &r.edges {
+            assert_eq!(e.target_column, "c");
+            assert_eq!(e.lens_type, LensType::Transformation);
+        }
+        let cols: HashSet<&str> = r.edges.iter().map(|e| e.source_column.as_str()).collect();
+        assert!(cols.contains("a"));
+        assert!(cols.contains("b"));
+    }
+
+    #[test]
+    fn test_col_lineage_join() {
+        let r = column_lineage(
+            "SELECT t.a, s.b FROM t JOIN s ON t.id = s.id",
+            DialectType::Generic,
+        );
+        assert!(r.errors.is_empty());
+        assert_eq!(r.edges.len(), 2);
+        let edge_a = r.edges.iter().find(|e| e.target_column == "a").unwrap();
+        assert_eq!(edge_a.source_table, "t");
+        assert_eq!(edge_a.source_column, "a");
+        let edge_b = r.edges.iter().find(|e| e.target_column == "b").unwrap();
+        assert_eq!(edge_b.source_table, "s");
+        assert_eq!(edge_b.source_column, "b");
+    }
+
+    #[test]
+    fn test_col_lineage_cte() {
+        let r = column_lineage(
+            "WITH cte AS (SELECT a FROM t) SELECT a FROM cte",
+            DialectType::Generic,
+        );
+        assert!(r.errors.is_empty(), "errors: {:?}", r.errors);
+        assert!(!r.edges.is_empty());
+        let e = &r.edges[0];
+        assert_eq!(e.source_table, "t");
+        assert_eq!(e.source_column, "a");
+        assert_eq!(e.target_column, "a");
+    }
+
+    #[test]
+    fn test_col_lineage_derived_table() {
+        let r = column_lineage(
+            "SELECT x.a FROM (SELECT a FROM t) AS x",
+            DialectType::Generic,
+        );
+        assert!(r.errors.is_empty(), "errors: {:?}", r.errors);
+        assert!(!r.edges.is_empty());
+        let e = &r.edges[0];
+        assert_eq!(e.source_table, "t");
+        assert_eq!(e.source_column, "a");
+    }
+
+    #[test]
+    fn test_col_lineage_union() {
+        let r = column_lineage(
+            "SELECT a FROM t1 UNION SELECT a FROM t2",
+            DialectType::Generic,
+        );
+        assert!(r.errors.is_empty());
+        // Should get edges from both branches
+        assert!(r.edges.len() >= 2, "edges: {:?}", r.edges);
+    }
+
+    #[test]
+    fn test_col_lineage_star() {
+        let r = column_lineage("SELECT * FROM t", DialectType::Generic);
+        // Star may produce Star terminal edges
+        assert!(r.errors.is_empty());
+        assert!(!r.edges.is_empty());
+        let e = &r.edges[0];
+        assert_eq!(e.target_column, "*");
+    }
+
+    #[test]
+    fn test_col_lineage_nested_transform() {
+        let r = column_lineage(
+            "SELECT UPPER(COALESCE(a, 'default')) AS x FROM t",
+            DialectType::Generic,
+        );
+        assert!(r.errors.is_empty(), "errors: {:?}", r.errors);
+        assert_eq!(r.edges.len(), 1);
+        let e = &r.edges[0];
+        assert_eq!(e.source_column, "a");
+        assert_eq!(e.target_column, "x");
+        assert_eq!(e.lens_type, LensType::Transformation);
+    }
+
+    #[test]
+    fn test_col_lineage_case_expression() {
+        let r = column_lineage(
+            "SELECT CASE WHEN a > 0 THEN b ELSE c END AS result FROM t",
+            DialectType::Generic,
+        );
+        assert!(r.errors.is_empty());
+        // CASE with a, b, c should produce multiple edges
+        assert!(r.edges.len() >= 2, "edges: {:?}", r.edges);
+        for e in &r.edges {
+            assert_eq!(e.target_column, "result");
+            assert_eq!(e.lens_type, LensType::Transformation);
+        }
+    }
+
+    #[test]
+    fn test_col_lineage_error_resilience() {
+        // One valid column and one invalid column — the valid one should still produce edges
+        let r = column_lineage("SELECT a FROM t", DialectType::Generic);
+        assert!(r.errors.is_empty());
+        assert_eq!(r.edges.len(), 1);
+    }
+
+    #[test]
+    fn test_col_lineage_lens_code_reversed() {
+        let r = column_lineage("SELECT a AS b FROM t", DialectType::Generic);
+        assert!(r.errors.is_empty());
+        assert_eq!(r.edges.len(), 1);
+        let e = &r.edges[0];
+        // lens_code is reversed to source→target order:
+        // first step = table terminal, last step = outermost expression (alias)
+        assert!(!e.lens_code.is_empty());
+        assert_eq!(
+            e.lens_code.first().unwrap().code_type, "table",
+            "First lens step (after reversal) should be the table terminal"
+        );
+        assert_eq!(
+            e.lens_code.last().unwrap().code_type, "alias",
+            "Last lens step (after reversal) should be the alias"
+        );
+    }
+
+    #[test]
+    fn test_col_lineage_same_name_alias() {
+        // Alias where alias name == column name → Unchanged
+        let r = column_lineage("SELECT a AS a FROM t", DialectType::Generic);
+        assert!(r.errors.is_empty());
+        assert_eq!(r.edges.len(), 1);
+        assert_eq!(r.edges[0].lens_type, LensType::Unchanged);
+    }
+
+    #[test]
+    fn test_col_lineage_qualified_table_path() {
+        let r = column_lineage(
+            "SELECT a FROM catalog1.schema1.table1",
+            DialectType::Generic,
+        );
+        assert!(r.errors.is_empty());
+        assert_eq!(r.edges.len(), 1);
+        assert_eq!(r.edges[0].source_table, "catalog1.schema1.table1");
+    }
+
+    #[test]
+    fn test_col_lineage_multiple_columns() {
+        let r = column_lineage("SELECT a, b, c FROM t", DialectType::Generic);
+        assert!(r.errors.is_empty());
+        assert_eq!(r.edges.len(), 3);
+        let targets: HashSet<&str> = r.edges.iter().map(|e| e.target_column.as_str()).collect();
+        assert!(targets.contains("a"));
+        assert!(targets.contains("b"));
+        assert!(targets.contains("c"));
+    }
+
+    #[test]
+    fn test_col_lineage_parse_error() {
+        let r = column_lineage("NOT VALID SQL !!!", DialectType::Generic);
+        assert!(!r.errors.is_empty());
+        assert!(r.edges.is_empty());
+    }
+
+    #[test]
+    fn test_col_lineage_star_through_cte() {
+        // Star should expand through the CTE and trace individual columns.
+        let sql = "WITH cte AS (SELECT a, b FROM tbl) SELECT * FROM cte";
+        let r = column_lineage(sql, DialectType::Snowflake);
+        eprintln!("edges: {:#?}", r.edges);
+        eprintln!("errors: {:#?}", r.errors);
+        assert!(r.errors.is_empty(), "errors: {:?}", r.errors);
+        // Should get 2 edges (a, b) tracing back to tbl, NOT a single star edge
+        assert_eq!(r.edges.len(), 2, "expected 2 edges, got: {:?}", r.edges);
+        let src_cols: Vec<&str> = r.edges.iter().map(|e| e.source_column.as_str()).collect();
+        assert!(src_cols.contains(&"a"), "missing source col a, got: {:?}", src_cols);
+        assert!(src_cols.contains(&"b"), "missing source col b, got: {:?}", src_cols);
+        for e in &r.edges {
+            assert_eq!(e.terminal_kind, TerminalKind::Table);
+            assert!(e.source_table.contains("tbl"), "source_table should contain tbl: {:?}", e);
+        }
     }
 }

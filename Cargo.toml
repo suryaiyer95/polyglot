@@ -3,6 +3,8 @@ resolver = "2"
 members = [
     "crates/polyglot-sql",
     "crates/polyglot-sql-wasm",
+    "crates/polyglot-sql-python",
+    "crates/polyglot-sql-tags",
 ]
 exclude = [
     "examples/rust",

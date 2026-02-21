@@ -1,0 +1,16 @@
+[package]
+name = "polyglot-sql-python"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Python bindings for polyglot-sql — a high-performance SQL transpiler"
+
+[lib]
+name = "_polyglot_core"
+crate-type = ["cdylib"]
+
+[dependencies]
+polyglot-sql = { path = "../polyglot-sql" }
+polyglot-sql-tags = { path = "../polyglot-sql-tags" }
+pyo3 = { version = "0.23", features = ["extension-module"] }
+serde_json = "1.0"
